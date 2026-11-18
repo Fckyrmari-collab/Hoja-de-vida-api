@@ -7,7 +7,7 @@ from dotenv import load_dotenv
 from flask import Flask, request, render_template, jsonify
 from database import conectar_bd
 from flask_cors import CORS
-from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.security import (generate_password_hash, check_password_hash)
 from flask_jwt_extended import (
     JWTManager,
     create_access_token,
@@ -15,7 +15,7 @@ from flask_jwt_extended import (
     get_jwt_identity,
     get_jwt
 )
-
+ 
 # Carga las variables del archivo .env (JWT_SECRET_KEY)
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
 
@@ -28,18 +28,15 @@ if not app.config["JWT_SECRET_KEY"]:
     raise RuntimeError("NO SE ENCONTRO LA LLAVE JWT")
 app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=8)   # el token dura 8 horas
 jwt = JWTManager(app)
-
-
+ 
 # Decorador: solo deja entrar a quien tenga ese rol dentro del token
-# Uso:  @rol_requerido("Reclutador")
 def rol_requerido(rol):
     def decorador(funcion):
         @wraps(funcion)
         @jwt_required()
         def wrapper(*args, **kwargs):
             claims = get_jwt()
-
-            if claims.get("rol") != rol:
+            if claims.get("rol", "").lower() != rol.lower():
                 return jsonify({"mensaje": "No tiene permiso para acceder"}), 403
             return funcion(*args, **kwargs)
         return wrapper
@@ -52,16 +49,12 @@ def probar_data():
         conec.close()
     return {"mensaje": "conexion ok"}
 
-
-
 # =========================================================
 # USUARIOS (tabla: usuarios)
 # =========================================================
 
-# Columnas que se devuelven (NUNCA se devuelve el password)
 COLUMNAS_USUARIO = "id_usuario, nombre_usuario, correo, rol, estado, fecha_nacimiento, fecha_creacion"
 ROLES = ("Administrador", "Instructor", "Aprendiz", "Reclutador")
-
 
 def formatear_usuario(usuario):
     """Convierte las fechas a texto (AAAA-MM-DD) para que se vean bien en el JSON."""
@@ -72,7 +65,6 @@ def formatear_usuario(usuario):
             usuario[campo] = valor.isoformat()
     return usuario
 
-
 def listar_usuarios_bd():
     conec = conectar_bd()
     cursor = conec.cursor(dictionary=True)
@@ -82,17 +74,15 @@ def listar_usuarios_bd():
     conec.close()
     return usuarios
 
-
-@app.route("/api/registro-usuario",methods=["POST"])
+@app.route("/api/registro-usuario", methods=["POST"])
 def registro_usuario():
     datos = request.get_json(silent=True) or {}
 
     nombre_usuario = (datos.get("nombre_usuario") or "").strip()
-    correo = (datos.get("correo") or "").strip().lower()   # en minúscula: "Ana@x.com" y "ana@x.com" son el mismo
+    correo = (datos.get("correo") or "").strip().lower()
     password = datos.get("password") or ""
-    fecha_nacimiento = (datos.get("fecha_nacimiento") or "").strip() or None   # opcional
+    fecha_nacimiento = (datos.get("fecha_nacimiento") or "").strip() or None
 
-    # 1. Validar datos
     faltantes = [campo for campo, valor in {
         "nombre_usuario": nombre_usuario,
         "correo": correo,
@@ -114,18 +104,14 @@ def registro_usuario():
     cursor = conec.cursor(dictionary=True)
     
     try:
-        # 2. Revisar que el correo NO exista
         cursor.execute("SELECT id_usuario FROM usuarios WHERE correo = %s", (correo,))
         if cursor.fetchone():
             return {"error": "Ese correo ya está registrado"}, 409
 
-        # 3. Revisar que el nombre de usuario NO exista
         cursor.execute("SELECT id_usuario FROM usuarios WHERE nombre_usuario = %s", (nombre_usuario,))
         if cursor.fetchone():
             return {"error": "Ese nombre de usuario ya existe"}, 409
 
-        # 4. Guardar con la contraseña encriptada
-        #    (rol y estado no se envían: la base de datos pone "Aprendiz" y "Activo" por defecto)
         sql = """INSERT INTO usuarios(nombre_usuario, correo, password, fecha_nacimiento)
                  VALUES(%s, %s, %s, %s)"""
         cursor.execute(sql, (nombre_usuario, correo, generate_password_hash(password), fecha_nacimiento))
@@ -134,10 +120,8 @@ def registro_usuario():
 
     except mysql.connector.IntegrityError as error:
         conec.rollback()
-        # 1062 = valor repetido (el UNIQUE de la base de datos no deja correos ni usuarios duplicados)
         if error.errno == 1062:
             return {"error": "El correo o el nombre de usuario ya están registrados"}, 409
-        # Cualquier otro problema de la base de datos (ej: una columna obligatoria vacía)
         return {"error": "Error en la base de datos", "detalle": error.msg}, 400
     finally:
         cursor.close()
@@ -155,8 +139,8 @@ def registro_usuario():
         },
     }, 201
 
-@app.route("/api/login",methods=["POST"])
-def login ():
+@app.route("/api/login", methods=["POST"])
+def login():
     datos = request.get_json(silent=True) or {}
     correo = (datos.get("correo") or "").strip().lower()
     password = datos.get("password") or ""
@@ -166,19 +150,19 @@ def login ():
 
     conec = conectar_bd()
     cursor = conec.cursor(dictionary=True)
+
     cursor.execute(f"SELECT {COLUMNAS_USUARIO}, password FROM usuarios WHERE correo = %s", (correo,))
     usuario = cursor.fetchone()
     cursor.close()
     conec.close()
 
     if usuario is None or not password_correcto(usuario["password"], password):
-        return {"error": "Correo o contraseña incorrectos"}, 401
+        return jsonify({"error": "Correo o contraseña incorrectos"}), 401
     if usuario["estado"] != "Activo":
-        return {"error": "El usuario está inactivo"}, 403
+        return jsonify({"error": "El usuario está inactivo"}), 403
 
-    usuario.pop("password")
+    usuario.pop("password", None)
 
-    # Crear el token JWT (identity debe ser texto; el rol va en los claims)
     token = create_access_token(
         identity=str(usuario["id_usuario"]),
         additional_claims={"rol": usuario["rol"], "correo": usuario["correo"]}
@@ -190,12 +174,10 @@ def login ():
         "usuario": formatear_usuario(usuario)
     }, 200
 
-
-# Ruta protegida: cualquier usuario con token
 @app.route("/api/perfil", methods=["GET"])
 @jwt_required()
 def perfil():
-    id_usuario = get_jwt_identity()   # el id que se guardó en el token
+    id_usuario = get_jwt_identity()
 
     conec = conectar_bd()
     cursor = conec.cursor(dictionary=True)
@@ -208,26 +190,38 @@ def perfil():
         return {"mensaje": "Usuario no encontrado"}, 404
     return {"usuario": formatear_usuario(usuario)}
 
-
-# Ruta protegida POR ROL: solo Reclutador
+# Ruta protegida para Reclutadores: Ver lista de usuarios
 @app.route("/api/reclutador/usuarios", methods=["GET"])
 @rol_requerido("Reclutador")
 def reclutador_usuarios():
     return {"usuarios": listar_usuarios_bd()}
 
+# Ruta protegida para Reclutadores: Ver TODAS las hojas de vida
+@app.route("/api/hojas-vida", methods=["GET"])
+@rol_requerido("Reclutador")
+def obtener_todas_hojas_vida():
+    conec = conectar_bd()
+    if not conec:
+        return jsonify({"error": "error de conexion"}), 500
+
+    cursor = conec.cursor(dictionary=True)
+    try:
+        cursor.execute("SELECT * FROM aprendices")
+        hojas_vida = cursor.fetchall()
+        return {"hojas_de_vida": hojas_vida}, 200
+    finally:
+        cursor.close()
+        conec.close()
 
 def password_correcto(hash_guardado, password):
-    # Los usuarios de prueba del .sql se crearon con SHA2 (no tienen el formato de werkzeug)
     if "$" not in hash_guardado:
         import hashlib
         return hashlib.sha256(password.encode()).hexdigest() == hash_guardado
     return check_password_hash(hash_guardado, password)
 
-
 @app.route("/api/usuarios", methods=["GET"])
 def listar_usuarios():
     return {"usuarios": listar_usuarios_bd()}
-
 
 @app.route("/api/usuarios/<int:id_usuario>", methods=["GET"])
 def obtener_usuario(id_usuario):
@@ -241,64 +235,118 @@ def obtener_usuario(id_usuario):
         return {"mensaje": "Usuario no encontrado"}, 404
     return formatear_usuario(usuario)
 
-
+# =========================================================
 # APRENDICES (HOJAS DE VIDA)
-
+# =========================================================
 
 @app.route("/api/registrohv", methods=["POST"])
+@jwt_required()
 def registrohvida():
+    id_usuario = int(get_jwt_identity())
+    claims = get_jwt()
+
+    if claims.get("rol", "").lower() != "aprendiz":
+        return {"mensaje": "Solo los aprendices pueden registrar HV"}, 403
+
     conec = conectar_bd()
     cursor = conec.cursor(dictionary=True)
-    datos = request.json
+    datos = request.json or {}
 
-    buscar = "SELECT id_aprendiz, nombre FROM aprendices WHERE correo = %s"
-    cursor.execute(buscar, (datos["correo"],))
-    usu = cursor.fetchone()
-
-    if usu:
+    # Validar si este id_usuario ya tiene una hoja de vida registrada
+    cursor.execute("SELECT id_aprendiz FROM aprendices WHERE id_usuario = %s", (id_usuario,))
+    if cursor.fetchone():
         cursor.close()
         conec.close()
-        return {"mensaje": "el usuario ya existe"}, 400
+        return {"mensaje": "Este usuario ya tiene una hoja de vida registrada"}, 400
 
-    # id_usuario: viene si llenó la hoja de vida con sesión iniciada; si es visualizador llega null
-    id_usuario = datos.get("id_usuario")
+    correo = (datos.get("correo") or "").strip().lower()
 
-    if id_usuario:
-        # Un usuario solo puede tener UNA hoja de vida
-        cursor.execute("SELECT id_aprendiz FROM aprendices WHERE id_usuario = %s", (id_usuario,))
-        if cursor.fetchone():
-            cursor.close()
-            conec.close()
-            return {"mensaje": "este usuario ya tiene una hoja de vida registrada"}, 400
+    # Validar si el correo ya existe en aprendices
+    cursor.execute("SELECT id_aprendiz FROM aprendices WHERE correo = %s", (correo,))
+    if cursor.fetchone():
+        cursor.close()
+        conec.close()
+        return {"mensaje": "El correo ya está registrado en otra hoja de vida"}, 400
 
     sql = """INSERT INTO aprendices(nombre, edad, ciudad, correo, foto, programa, ficha, jornada, id_usuario)
              VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)"""
     valor = (
-        datos["nombre"],
-        datos["edad"],
-        datos["ciudad"],
-        datos["correo"],
+        datos.get("nombre"),
+        datos.get("edad"),
+        datos.get("ciudad"),
+        correo,
         datos.get("foto"),
-        datos["programa"],
-        datos["ficha"],
+        datos.get("programa"),
+        datos.get("ficha"),
         datos.get("jornada", "Mañana"),
-        id_usuario
+        id_usuario  # Vinculación segura desde el token
     )
 
     try:
         cursor.execute(sql, valor)
         conec.commit()
         id_generado = cursor.lastrowid
-    except mysql.connector.IntegrityError:
+    except mysql.connector.IntegrityError as error:
         conec.rollback()
-        return {"mensaje": "el id_usuario no existe o ya tiene hoja de vida"}, 400
+        cursor.close()
+        conec.close()
+        return {"mensaje": "Error en la base de datos", "detalle": str(error)}, 400
     finally:
         cursor.close()
         conec.close()
 
     return {"mensaje": "Hoja de vida creada", "id": id_generado}, 201
 
+# Ruta para que el aprendiz consulte su propia hoja de vida completa
+@app.route("/api/mi-hoja-vida", methods=["GET"])
+@jwt_required()
+def mi_hoja_vida():
+    id_usuario = get_jwt_identity()
+    claims = get_jwt()
+
+    if claims.get("rol", "").lower() != "aprendiz":
+        return {"mensaje": "Consulta exclusiva para aprendices"}, 403
+
+    conec = conectar_bd()
+    cursor = conec.cursor(dictionary=True)
+
+    cursor.execute("SELECT * FROM aprendices WHERE id_usuario = %s", (id_usuario,))
+    aprendiz = cursor.fetchone()
+    if not aprendiz:
+        cursor.close()
+        conec.close()
+        return {"mensaje": "No se encontró la hoja de vida para este usuario"}, 404
+
+    id_aprendiz = aprendiz["id_aprendiz"]
+
+    cursor.execute("SELECT * FROM informacion_academica WHERE id_aprendiz = %s", (id_aprendiz,))
+    estudio = cursor.fetchone()
+
+    if estudio:
+        cursor.execute("SELECT * FROM cursos WHERE id_academico = %s", (estudio["id_academico"],))
+        estudio["cursos"] = cursor.fetchall()
+
+    cursor.execute("SELECT * FROM experiencias WHERE id_aprendiz = %s", (id_aprendiz,))
+    experiencias = cursor.fetchall()
+
+    for exp in experiencias:
+        cursor.execute("SELECT * FROM habilidades WHERE id_experiencia = %s", (exp["id_experiencia"],))
+        exp["habilidades"] = cursor.fetchall()
+        
+        cursor.execute("SELECT * FROM funciones WHERE id_experiencia = %s", (exp["id_experiencia"],))
+        exp["funciones"] = cursor.fetchall()
+
+    cursor.close()
+    conec.close()
+
+    aprendiz["informacion_academica"] = estudio
+    aprendiz["experiencias"] = experiencias
+
+    return aprendiz, 200
+
+# =========================================================
 # INFORMACIÓN ACADÉMICA (tabla: informacion_academica)
+# =========================================================
 
 @app.route("/api/aprendices/<int:id_aprendiz>/estudios", methods=["GET"])
 def listar_estudios(id_aprendiz):
@@ -387,7 +435,6 @@ def eliminar_estudio(id_academico):
 
 # =========================================================
 # CURSOS (tabla: cursos)
-# Relación 1:N con informacion_academica
 # =========================================================
 
 @app.route("/api/estudios/<int:id_academico>/cursos", methods=["GET"])
@@ -604,7 +651,7 @@ def registrar_funcion(id_experiencia):
     return {"mensaje": "Función registrada", "id": id_generado}, 201
 
 # =========================================================
-# CONSULTA COMPLETA DE HOJA DE VIDA
+# CONSULTA COMPLETA DE HOJA DE VIDA POR ID
 # =========================================================
 
 @app.route("/api/aprendices/<int:id_aprendiz>/completo", methods=["GET"])
@@ -646,7 +693,6 @@ def hoja_vida_completa(id_aprendiz):
 
 @app.route("/")
 def inicio():
-    # Página principal: lista de usuarios + formulario de registro (templates/index.html)
     return render_template("index.html", usuarios=listar_usuarios_bd())
 
 if __name__ == '__main__':

@@ -11,7 +11,7 @@ from getpass import getpass
 def crear_administrador():
     nombre = input("Nombre del reclutador: ").strip()
     correo = input("Correo electrónico: ").strip().lower()
-    password = getpass("Contraseña: ")   # no se ve mientras escribes (es normal)
+    password = getpass("Contraseña: ")   
 
     if not nombre or not correo or len(password) < 8:
         print("Verifica los datos. La clave requiere mínimo 8 caracteres")
@@ -32,8 +32,7 @@ def crear_administrador():
 
         password_hash = generate_password_hash(password)
 
-        # CAMBIO 2: la columna es nombre_usuario (no nombre)
-        # CAMBIO 3: rol y estado son ENUM -> 'Reclutador' y 'Activo' (no 'reclutador' ni 1)
+       
         sql = """
             INSERT INTO usuarios
             (nombre_usuario, correo, password, rol, estado)
