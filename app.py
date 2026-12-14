@@ -1,6 +1,9 @@
 from datetime import date, datetime, timedelta
 from functools import wraps
+import json
 import os
+import re
+import uuid
 
 import mysql.connector
 from dotenv import load_dotenv
@@ -8,6 +11,7 @@ from flask import Flask, request, render_template, jsonify
 from database import conectar_bd
 from flask_cors import CORS
 from werkzeug.security import (generate_password_hash, check_password_hash)
+from werkzeug.utils import secure_filename
 from flask_jwt_extended import (
     JWTManager,
     create_access_token,
@@ -28,6 +32,35 @@ if not app.config["JWT_SECRET_KEY"]:
     raise RuntimeError("NO SE ENCONTRO LA LLAVE JWT")
 app.config["JWT_ACCESS_TOKEN_EXPIRES"] = timedelta(hours=8)   # el token dura 8 horas
 jwt = JWTManager(app)
+
+# Fotos de las hojas de vida: se guardan en static/fotos y se ven en
+# http://127.0.0.1:5000/static/fotos/<nombre_del_archivo>
+app.config["MAX_CONTENT_LENGTH"] = 5 * 1024 * 1024   # máximo 5 MB por envío
+CARPETA_FOTOS = os.path.join(app.root_path, "static", "fotos")
+EXTENSIONES_FOTO = {"png", "jpg", "jpeg", "gif", "webp"}
+
+
+@app.errorhandler(413)
+def archivo_muy_grande(error):
+    return jsonify({"error": "La foto es muy pesada. El máximo es 5 MB"}), 413
+
+
+# ---------------------------------------------------------
+# Funciones de apoyo para validar
+# ---------------------------------------------------------
+
+def texto(valor):
+    """Convierte cualquier valor a texto sin espacios a los lados ('' si viene vacío)."""
+    return str(valor if valor is not None else "").strip()
+
+
+def correo_valido(correo):
+    return re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", correo) is not None
+
+
+def calcular_edad(fecha):
+    hoy = date.today()
+    return hoy.year - fecha.year - ((hoy.month, hoy.day) < (fecha.month, fecha.day))
  
 # Decorador: solo deja entrar a quien tenga ese rol dentro del token
 def rol_requerido(rol):
@@ -78,27 +111,34 @@ def listar_usuarios_bd():
 def registro_usuario():
     datos = request.get_json(silent=True) or {}
 
-    nombre_usuario = (datos.get("nombre_usuario") or "").strip()
-    correo = (datos.get("correo") or "").strip().lower()
+    nombre_usuario = texto(datos.get("nombre_usuario"))
+    correo = texto(datos.get("correo")).lower()
     password = datos.get("password") or ""
-    fecha_nacimiento = (datos.get("fecha_nacimiento") or "").strip() or None
+    fecha_nacimiento = texto(datos.get("fecha_nacimiento"))
 
+    # La fecha de nacimiento es obligatoria porque en la tabla usuarios es NOT NULL
     faltantes = [campo for campo, valor in {
         "nombre_usuario": nombre_usuario,
         "correo": correo,
         "password": password,
+        "fecha_nacimiento": fecha_nacimiento,
     }.items() if not valor]
     if faltantes:
         return {"error": "Faltan campos obligatorios", "campos": faltantes}, 400
-    if "@" not in correo or "." not in correo.split("@")[-1]:
+    if not re.fullmatch(r"[A-Za-z0-9._-]{3,50}", nombre_usuario):
+        return {"error": "El nombre de usuario debe tener de 3 a 50 caracteres, sin espacios (letras, números, punto, guion o guion bajo)"}, 400
+    if len(correo) > 150 or not correo_valido(correo):
         return {"error": "El correo no es válido"}, 400
     if len(password) < 6:
         return {"error": "La contraseña debe tener mínimo 6 caracteres"}, 400
-    if fecha_nacimiento:
-        try:
-            datetime.strptime(fecha_nacimiento, "%Y-%m-%d")
-        except ValueError:
-            return {"error": "fecha_nacimiento debe tener el formato AAAA-MM-DD"}, 400
+    try:
+        nacimiento = datetime.strptime(fecha_nacimiento, "%Y-%m-%d").date()
+    except ValueError:
+        return {"error": "fecha_nacimiento debe tener el formato AAAA-MM-DD"}, 400
+    if nacimiento > date.today():
+        return {"error": "La fecha de nacimiento no puede ser futura"}, 400
+    if calcular_edad(nacimiento) < 14:
+        return {"error": "Debes tener mínimo 14 años para registrarte"}, 400
 
     conec = conectar_bd()
     cursor = conec.cursor(dictionary=True)
@@ -242,60 +282,205 @@ def obtener_usuario(id_usuario):
 @app.route("/api/registrohv", methods=["POST"])
 @jwt_required()
 def registrohvida():
+    """
+    Guarda la hoja de vida COMPLETA en un solo paso:
+    aprendices + informacion_academica + cursos + experiencias + habilidades + funciones.
+
+    Acepta dos formatos:
+      - multipart/form-data (lo que manda React): campo "datos" con el JSON y campo "foto" con la imagen
+      - application/json (para probar en Postman sin foto)
+
+    Si algo falla, se hace rollback y NO queda nada guardado a medias.
+    """
     id_usuario = int(get_jwt_identity())
     claims = get_jwt()
 
     if claims.get("rol", "").lower() != "aprendiz":
-        return {"mensaje": "Solo los aprendices pueden registrar HV"}, 403
+        return {"error": "Solo los aprendices pueden registrar hoja de vida"}, 403
+
+    # 1. Leer los datos
+    foto = None
+    if "datos" in request.form:
+        try:
+            datos = json.loads(request.form.get("datos") or "{}")
+        except ValueError:
+            return {"error": "El campo 'datos' no es un JSON válido"}, 400
+        foto = request.files.get("foto")
+        if foto is not None and foto.filename == "":
+            foto = None
+    else:
+        datos = request.get_json(silent=True) or {}
+
+    if not isinstance(datos, dict):
+        return {"error": "Formato de datos no válido"}, 400
+
+    # 2. Validar
+    hoja, errores = validar_hoja_vida(datos)
+    extension = ""
+    if foto is not None:
+        extension = foto.filename.rsplit(".", 1)[-1].lower() if "." in foto.filename else ""
+        if extension not in EXTENSIONES_FOTO:
+            errores.append("La foto debe ser una imagen (png, jpg, jpeg, gif o webp)")
+    if errores:
+        return {"error": errores[0], "errores": errores}, 400
 
     conec = conectar_bd()
     cursor = conec.cursor(dictionary=True)
-    datos = request.json or {}
-
-    # Validar si este id_usuario ya tiene una hoja de vida registrada
-    cursor.execute("SELECT id_aprendiz FROM aprendices WHERE id_usuario = %s", (id_usuario,))
-    if cursor.fetchone():
-        cursor.close()
-        conec.close()
-        return {"mensaje": "Este usuario ya tiene una hoja de vida registrada"}, 400
-
-    correo = (datos.get("correo") or "").strip().lower()
-
-    # Validar si el correo ya existe en aprendices
-    cursor.execute("SELECT id_aprendiz FROM aprendices WHERE correo = %s", (correo,))
-    if cursor.fetchone():
-        cursor.close()
-        conec.close()
-        return {"mensaje": "El correo ya está registrado en otra hoja de vida"}, 400
-
-    sql = """INSERT INTO aprendices(nombre, edad, ciudad, correo, foto, programa, ficha, jornada, id_usuario)
-             VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)"""
-    valor = (
-        datos.get("nombre"),
-        datos.get("edad"),
-        datos.get("ciudad"),
-        correo,
-        datos.get("foto"),
-        datos.get("programa"),
-        datos.get("ficha"),
-        datos.get("jornada", "Mañana"),
-        id_usuario  # Vinculación segura desde el token
-    )
-
+    ruta_foto_disco = None
     try:
-        cursor.execute(sql, valor)
+        # 3. Un usuario solo puede tener una hoja de vida
+        cursor.execute("SELECT id_aprendiz FROM aprendices WHERE id_usuario = %s", (id_usuario,))
+        if cursor.fetchone():
+            return {"error": "Ya registraste tu hoja de vida"}, 409
+
+        cursor.execute("SELECT id_aprendiz FROM aprendices WHERE correo = %s", (hoja["correo"],))
+        if cursor.fetchone():
+            return {"error": "Ese correo ya está registrado en otra hoja de vida"}, 409
+
+        # 4. Guardar la foto en static/fotos con un nombre único
+        nombre_foto = None
+        if foto is not None:
+            os.makedirs(CARPETA_FOTOS, exist_ok=True)
+            base = secure_filename(foto.filename.rsplit(".", 1)[0]) or "foto"
+            nombre_archivo = f"{id_usuario}_{uuid.uuid4().hex[:8]}_{base[:40]}.{extension}"
+            ruta_foto_disco = os.path.join(CARPETA_FOTOS, nombre_archivo)
+            foto.save(ruta_foto_disco)
+            nombre_foto = f"fotos/{nombre_archivo}"
+
+        # 5. Datos personales (tabla aprendices)
+        cursor.execute(
+            """INSERT INTO aprendices(nombre, edad, ciudad, correo, foto, programa, ficha, jornada, id_usuario)
+               VALUES(%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+            (hoja["nombre"], hoja["edad"], hoja["ciudad"], hoja["correo"], nombre_foto,
+             hoja["programa"], hoja["ficha"], hoja["jornada"], id_usuario)
+        )
+        id_aprendiz = cursor.lastrowid
+
+        # 6. Información académica + cursos
+        cursor.execute(
+            """INSERT INTO informacion_academica(id_aprendiz, nivel, titulo, institucion, graduacion)
+               VALUES(%s, %s, %s, %s, %s)""",
+            (id_aprendiz, hoja["nivel"], hoja["titulo"], hoja["institucion"], hoja["graduacion"])
+        )
+        id_academico = cursor.lastrowid
+        for curso in hoja["cursos"]:
+            cursor.execute("INSERT INTO cursos(id_academico, nombre_curso) VALUES(%s, %s)",
+                           (id_academico, curso))
+
+        # 7. Experiencias + habilidades + funciones
+        for exp in hoja["experiencias"]:
+            cursor.execute(
+                "INSERT INTO experiencias(id_aprendiz, empresa, cargo, tiempo) VALUES(%s, %s, %s, %s)",
+                (id_aprendiz, exp["empresa"], exp["cargo"], exp["tiempo"])
+            )
+            id_experiencia = cursor.lastrowid
+            for habilidad in exp["habilidades"]:
+                cursor.execute("INSERT INTO habilidades(id_experiencia, nombre_habilidad) VALUES(%s, %s)",
+                               (id_experiencia, habilidad))
+            for funcion in exp["funciones"]:
+                cursor.execute("INSERT INTO funciones(id_experiencia, nombre_funcion) VALUES(%s, %s)",
+                               (id_experiencia, funcion))
+
         conec.commit()
-        id_generado = cursor.lastrowid
-    except mysql.connector.IntegrityError as error:
+
+    except mysql.connector.Error as error:
         conec.rollback()
-        cursor.close()
-        conec.close()
-        return {"mensaje": "Error en la base de datos", "detalle": str(error)}, 400
+        if ruta_foto_disco and os.path.exists(ruta_foto_disco):
+            os.remove(ruta_foto_disco)
+        if error.errno == 1062:
+            return {"error": "Ya existe una hoja de vida con esos datos (correo o usuario repetido)"}, 409
+        return {"error": "Error en la base de datos", "detalle": error.msg}, 500
     finally:
         cursor.close()
         conec.close()
 
-    return {"mensaje": "Hoja de vida creada", "id": id_generado}, 201
+    return {"mensaje": "Hoja de vida guardada correctamente", "id_aprendiz": id_aprendiz}, 201
+
+
+def validar_hoja_vida(datos):
+    """Revisa todos los campos y devuelve (datos_limpios, lista_de_errores)."""
+    errores = []
+
+    def obligatorio(campo, nombre_bonito, maximo):
+        valor = texto(datos.get(campo))
+        if not valor:
+            errores.append(f"El campo '{nombre_bonito}' es obligatorio")
+        elif len(valor) > maximo:
+            errores.append(f"El campo '{nombre_bonito}' admite máximo {maximo} caracteres")
+        return valor
+
+    def lista_de_textos(valor, nombre_bonito, maximo):
+        if valor is None:
+            return []
+        if not isinstance(valor, list):
+            errores.append(f"'{nombre_bonito}' debe ser una lista")
+            return []
+        limpios = [texto(v) for v in valor if texto(v)]
+        for v in limpios:
+            if len(v) > maximo:
+                errores.append(f"Cada elemento de '{nombre_bonito}' admite máximo {maximo} caracteres")
+                break
+        return limpios
+
+    hoja = {
+        "nombre": obligatorio("nombre", "Nombre completo", 150),
+        "ciudad": obligatorio("ciudad", "Ciudad", 100),
+        "correo": obligatorio("correo", "Correo", 150).lower(),
+        "programa": obligatorio("programa", "Programa de formación", 150),
+        "nivel": obligatorio("nivel", "Nivel educativo", 100),
+        "titulo": obligatorio("titulo", "Título", 150),
+        "institucion": obligatorio("institucion", "Institución", 150),
+        "jornada": texto(datos.get("jornada")) or "Mañana",
+    }
+
+    if hoja["correo"] and not correo_valido(hoja["correo"]):
+        errores.append("El correo no es válido")
+
+    edad = texto(datos.get("edad"))
+    if not edad.isdigit() or not 14 <= int(edad) <= 100:
+        errores.append("La edad debe ser un número entre 14 y 100")
+    hoja["edad"] = int(edad) if edad.isdigit() else None
+
+    ficha = texto(datos.get("ficha"))
+    if not ficha.isdigit() or len(ficha) > 10 or int(ficha) > 2147483647:
+        errores.append("La ficha debe ser un número (máximo 10 dígitos)")
+    hoja["ficha"] = int(ficha) if ficha.isdigit() else None
+
+    if hoja["jornada"] not in ("Mañana", "Tarde", "Noche", "Mixta"):
+        errores.append("La jornada debe ser Mañana, Tarde, Noche o Mixta")
+
+    graduacion = texto(datos.get("graduacion"))
+    if not re.fullmatch(r"\d{4}", graduacion) or not 1950 <= int(graduacion) <= date.today().year + 6:
+        errores.append("El año de graduación debe ser un año válido (4 dígitos)")
+    hoja["graduacion"] = graduacion
+
+    hoja["cursos"] = lista_de_textos(datos.get("cursos"), "Cursos", 150)
+    if not hoja["cursos"]:
+        errores.append("Debes agregar al menos un curso")
+
+    hoja["experiencias"] = []
+    experiencias = datos.get("experiencias") or []
+    if not isinstance(experiencias, list):
+        errores.append("'experiencias' debe ser una lista")
+        experiencias = []
+    for numero, exp in enumerate(experiencias, start=1):
+        if not isinstance(exp, dict):
+            errores.append(f"La experiencia {numero} no tiene un formato válido")
+            continue
+        empresa, cargo, tiempo = texto(exp.get("empresa")), texto(exp.get("cargo")), texto(exp.get("tiempo"))
+        if not empresa or not cargo:
+            errores.append(f"La experiencia {numero} necesita empresa y cargo")
+        if len(empresa) > 150 or len(cargo) > 150 or len(tiempo) > 50:
+            errores.append(f"La experiencia {numero} tiene textos demasiado largos")
+        hoja["experiencias"].append({
+            "empresa": empresa,
+            "cargo": cargo,
+            "tiempo": tiempo or None,
+            "habilidades": lista_de_textos(exp.get("habilidades"), "Habilidades", 100),
+            "funciones": lista_de_textos(exp.get("funciones"), "Funciones", 150),
+        })
+
+    return hoja, errores
 
 # Ruta para que el aprendiz consulte su propia hoja de vida completa
 @app.route("/api/mi-hoja-vida", methods=["GET"])
